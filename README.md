@@ -33,36 +33,52 @@ int main()
 
 ## Methods
 
+Every method locks the buffer (FreeRTOS mutex, see `ThreadSafe`), so one thread can write while another reads.
+
 ### `WriteLine`
-Writes a line to the buffer. The first argument is the line itself, and the second argument is its length. Returns a unique ID for the line. If the method returns 0, it means the line exceeds half of the buffer's capacity.
+Writes a line to the buffer. The first argument is the line itself, and the second argument is its length. Returns a unique ID for the line: IDs start at 1 and grow by one per line. Returns 0 if the data is empty or longer than half of the buffer's capacity.
+
+When the line does not fit, or the buffer already holds `maxLines` lines, the oldest lines are dropped to make room.
 
 ### `WriteToLastLine`
-Appends data to the end of the last line. The first argument is the identifier of the last row, and the second and third are the data and its length. Returns 0 if there is an error, the buffer is half full, or the line ID does not match the last valid line ID.
+Appends data to the end of the last line. The first argument is the identifier of the last line, and the second and third are the data and its length. For `char` data, a `'\0'` that ends the line is replaced by the new data, so two strings join into one. Returns the line's ID, or 0 if the data is empty, the ID is not the last line's, or the line would take more than half of the buffer. Older lines are dropped to make room.
 
 ### `ReadFirst`
-Reads and returns a pointer to the first line in the buffer as a `BufferLine<T>` structure, where T is the data type. If buffer is empty returns nullptr.
+Reads and returns a copy of the first line in the buffer as a `BufferLine<T>`, where T is the data type. If the buffer is empty returns nullptr.
 
 ### `ReadNext`
-Takes the ID of a line and returns a pointer to the next line in the buffer. Returns nullptr if there is no next line.
+Takes the ID of a line and returns a copy of the next line in the buffer. Returns nullptr if there is no next line. If the line with that ID was already overwritten, it returns the first line, so a reader that fell behind goes on with what is left.
 
 ### `ReadLast`
-Reads and returns a pointer to the last line in the buffer as a `BufferLine<T>` structure. If buffer is empty returns nullptr.
+Reads and returns a copy of the last line in the buffer as a `BufferLine<T>`. If the buffer is empty returns nullptr.
 
 ### `FreeAndReadNext`
-Frees the current line's resources by calling its destructor and returns a pointer to the next line in the buffer. Useful for iterating through the buffer.
+Deletes the given line and returns the next line in the buffer. Useful for iterating through the buffer.
 
 ## Notes
 
-* The `BufferLine<T>` structure requires manual cleanup after use, typically through its destructor.
+* Reading returns a copy made while the buffer was locked: another thread cannot overwrite it while you read it, and a line that wraps around the end of the buffer comes back in one piece. Delete it when done (or use `FreeAndReadNext`).
+* Reading may return nullptr when there is no memory for the copy.
 * When working with text, consider the null-terminator when specifying the length.
-* If an array occupies more than half of the buffer, the WriteLine method returns 0.
-* If the array takes up more than half of the buffer, the WriteLine (WriteToLastLine) method fails and returns 0.
+* A line may take at most half of the buffer.
+* `T` must be trivially copyable: lines are copied with `memcpy`.
+* The buffer cannot be copied.
 
-Feel free to customize the buffer for different data types by changing the template parameter during initialization.
+## Tests
+
+The tests run on a PC, with a stand-in for FreeRTOS (`test/freertos/`):
+
+```sh
+make -C test        # address and undefined-behaviour sanitizers
+make -C test tsan   # a writer and a reader on two threads, thread sanitizer
+make -C test debug  # with the HTML snapshot below
+```
+
+Besides the cases of each method, a test runs thousands of random writes, appends and reads against a plain list and checks that the buffer holds the same lines.
 
 # An example with an explanation
 
-Add SnapshotToFile method.
+Add SnapshotToFile method:
 
 ```C++
 #define DebugMode_FlexibleCircularBuffer

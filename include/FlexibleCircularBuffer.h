@@ -3,10 +3,17 @@
 #ifndef FlexibleCircularBuffer_h
 #define FlexibleCircularBuffer_h
 
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
+#ifndef FreeRTOS
 #define FreeRTOS 1
+#endif
+#ifndef ThreadSafe
 #define ThreadSafe FreeRTOS
+#endif
 
 #ifdef ThreadSafe
 #if ThreadSafe == FreeRTOS
@@ -27,6 +34,8 @@
 #include <filesystem>
 #endif
 
+/// A copy of one line, taken while the buffer was locked: another thread
+/// writing meanwhile cannot change it. Delete it when done.
 template <typename BuffT>
 struct BufferLine
 {
@@ -48,6 +57,9 @@ public:
   {
     return _id;
   }
+
+  BufferLine(const BufferLine &) = delete;
+  BufferLine &operator=(const BufferLine &) = delete;
 
   /// Destructor
   ~BufferLine()
@@ -88,44 +100,33 @@ public:
   }
 };
 
+/// Where a line lies in the buffer: it may run past the end and go on from
+/// the start.
 struct BufferLineMarker
 {
 public:
-  /// Start index of the line in buffer data.
-  int16_t startIndex = 0;
-  /// End index of the line in buffer data.
-  int16_t endIndex = 0;
-  /// Identifier of the line.
+  /// Index of the line's first cell in the buffer data.
+  uint16_t startIndex = 0;
+  /// Cells the line takes, at least 1.
+  uint16_t length = 0;
+  /// Identifier of the line, never 0.
   uint32_t id = 0;
-
-  /// @brief Check if the line intersects with the given line.
-  bool inIntersection(BufferLineMarker &line)
-  {
-    // Check if both lines are not fragmented.
-    if (startIndex < endIndex && line.startIndex < line.endIndex)
-    {
-      // If the start index is less than the line start index, the intersection
-      // is at the start of the line.
-      if (startIndex <= line.startIndex)
-        return endIndex >= line.startIndex;
-      // Otherwise, the intersection is at the end of the line.
-      return line.endIndex >= startIndex;
-    }
-    // if both lines are fragmented, then they exactly intersect.
-    if (startIndex > endIndex && line.startIndex > line.endIndex)
-      return true;
-    // we check depending on which of the lines is fragmented
-    if (startIndex > endIndex)
-      return line.startIndex <= endIndex || line.endIndex >= startIndex;
-    return startIndex <= line.endIndex || endIndex >= line.startIndex;
-  }
 };
 
 /// @brief circular buffer for data of different lengths
+///
+/// Lines lie one after another in the buffer, oldest first; a new line
+/// takes the room of the oldest ones when it does not fit, or when there
+/// are already maxLines lines. A line may take at most half the buffer.
+/// Every public method locks the buffer (with ThreadSafe), so lines can be
+/// written and read from different threads.
 /// @tparam BuffT Type of the buffer.
 template <typename BuffT>
 class FlexibleCircularBuffer
 {
+  static_assert(std::is_trivially_copyable<BuffT>::value,
+                "lines are copied with memcpy: BuffT must be trivially copyable");
+
 public:
   FlexibleCircularBuffer(uint16_t bufferSize = 4096, uint16_t maxLines = 128)
       : _bufferSize(bufferSize),
@@ -137,123 +138,84 @@ public:
 #endif
 #endif
 
-    buff = new BuffT[_bufferSize];
+    buff = new BuffT[_bufferSize]();
     lines = new BufferLineMarker[_maxLines];
   }
+
+  FlexibleCircularBuffer(const FlexibleCircularBuffer &) = delete;
+  FlexibleCircularBuffer &operator=(const FlexibleCircularBuffer &) = delete;
 
   ~FlexibleCircularBuffer()
   {
     delete[] buff;
     delete[] lines;
+#ifdef ThreadSafe
+#if ThreadSafe == FreeRTOS
+    if (sync_mutex)
+      vSemaphoreDelete(sync_mutex);
+#endif
+#endif
   }
 
   /// @brief Write new line to buffer
   /// @param data data
   /// @param length data length
-  /// @return id of the created line. 0 if error
+  /// @return id of the created line. 0 if error: no data, or more than half the buffer
   uint32_t WriteLine(const BuffT *data, uint16_t length)
   {
-    // If the length of the data is 0, return 0.
-    if (length == 0)
+    if (data == nullptr || length == 0 || length > _bufferSize / 2 || _maxLines == 0)
       return 0;
 
-    // for the correct operation of the algorithm, there must always be at least two active lines in the buffer.
-    // therefore, we check that the new lines data does not occupy more than half of the buffer.
-    if (length > _bufferSize / 2)
-      return 0;
+    Lock lock(*this);
 
-    sync_lock();
+    while (_count > 0 && (_used + length > _bufferSize || _count == _maxLines))
+      dropFirst();
 
-    // Get the next index to write to.
-    int16_t nextIndex = getNextIndex(_indexLastLine);
+    BufferLineMarker line;
+    line.startIndex = _writeIndex;
+    line.length = length;
+    line.id = nextId();
+    copyIn(line.startIndex, data, length);
 
-    // Create a new line.
-    BufferLineMarker newLine;
-    newLine.endIndex = 0;
+    lines[slot(_count)] = line;
+    _count++;
+    _used += length;
+    _writeIndex = endOf(line);
 
-    // if the data fits into the buffer without fragmentation, then we simply write it to the buffer
-    if ((lines[_indexLastLine].endIndex + length + 1) < _bufferSize)
-    {
-      memcpy(_indexLastLine == -1 ? buff : (buff + lines[_indexLastLine].endIndex + 1), data, length * sizeof(BuffT));
-      newLine.endIndex = (_indexLastLine == -1 ? 0 : lines[_indexLastLine].endIndex + 1) + length - 1;
-    }
-    else
-    {
-      // Otherwise, we need to split the line.
-      memcpy(_indexLastLine == -1 ? buff : (buff + lines[_indexLastLine].endIndex + 1),
-             data,
-             (_bufferSize - lines[_indexLastLine].endIndex - 1) * sizeof(BuffT));
-      newLine.endIndex = _bufferSize - lines[_indexLastLine].endIndex - 1;
-      data += newLine.endIndex;
-      length -= newLine.endIndex;
-
-      // Write the rest of the data to a new line.
-      memcpy(buff, data, length * sizeof(BuffT));
-      newLine.endIndex = length - 1;
-    }
-
-    // If this is the first line, then it is the first line.
-    if (_indexLastLine == -1)
-    {
-      newLine.startIndex = 0;
-      newLine.id = 0;
-    }
-    else
-    {
-      // Otherwise, we need to find the start index of the new line.
-      newLine.startIndex = (lines[_indexLastLine].endIndex + 1) % _bufferSize;
-      newLine.id = lines[_indexLastLine].id + 1;
-    }
-
-    // if the data of the line we just recorded intersects with the previously recorded lines,
-    // then we erase the data about the overwritten lines.
-    if (_indexFirstLine == -1)
-      _indexFirstLine = nextIndex;
-    else
-      FixIntersection(newLine);
-
-    // Set the new line as the last line.
-    _indexLastLine = nextIndex;
-    lines[_indexLastLine] = newLine;
-
-    sync_unlock();
-
-    // Return the id of the new line.
-    return newLine.id;
+    return line.id;
   }
 
-  /// @brief add data to last line
+  /// @brief add data to last line. For char data, a '\0' that ends the line is replaced by the new data.
   /// @param id id of the last line of data, in order to make sure that the data will be written exactly in the required line, if a new line was created and you try to write in the old line, 0 will be returned
   /// @param data data
   /// @param length data length
-  /// @return id of the created line. 0 if error
+  /// @return id of the line. 0 if error: no data, not the last line, or the line would take more than half the buffer
   uint32_t WriteToLastLine(uint32_t id, const BuffT *data, uint16_t length)
   {
-    if (_indexLastLine == -1 || id != lines[_indexLastLine].id ||
-        calculateLineLength(lines[_indexLastLine]) > _bufferSize / 2)
+    if (data == nullptr || length == 0)
       return 0;
 
-    // if the data fits into the buffer without fragmentation, then we simply write it to the buffer
-    if ((lines[_indexLastLine].endIndex + length + 1) < _bufferSize)
-    {
-      memcpy(buff + lines[_indexLastLine].endIndex + 1, data, length * sizeof(BuffT));
-      lines[_indexLastLine].endIndex = lines[_indexLastLine].endIndex + length;
-    }
-    else
-    {
-      // Otherwise, we need to split the line.
-      memcpy(buff + lines[_indexLastLine].endIndex + 1, data,
-             (_bufferSize - lines[_indexLastLine].endIndex - 1) * sizeof(BuffT));
-      lines[_indexLastLine].endIndex = _bufferSize - lines[_indexLastLine].endIndex - 1;
-      data += lines[_indexLastLine].endIndex;
-      length -= lines[_indexLastLine].endIndex;
+    Lock lock(*this);
 
-      // Write the rest of the data to a new line.
-      memcpy(buff, data, length * sizeof(BuffT));
-      lines[_indexLastLine].endIndex = length - 1;
-    }
+    if (_count == 0 || lines[slot(_count - 1)].id != id)
+      return 0;
 
-    FixIntersection(lines[_indexLastLine]);
+    BufferLineMarker &last = lines[slot(_count - 1)];
+    uint16_t keep = last.length;
+    if (std::is_same<BuffT, char>::value && buff[cell(last.startIndex, keep - 1)] == BuffT())
+      keep--;
+    if (keep + length > _bufferSize / 2)
+      return 0;
+
+    // The last line takes at most half the buffer, so only older lines go.
+    uint16_t grow = keep + length - last.length;
+    while (_used + grow > _bufferSize)
+      dropFirst();
+
+    copyIn(cell(last.startIndex, keep), data, length);
+    last.length = keep + length;
+    _used += grow;
+    _writeIndex = endOf(last);
 
     return id;
   }
@@ -262,53 +224,35 @@ public:
   /// @return BufferLine or nullptr if empty
   BufferLine<BuffT> *ReadFirst()
   {
-    if (_indexFirstLine < 0)
-      return nullptr;
-
-    sync_lock();
-    BufferLine<BuffT> *ret = CreateBufferLine(_indexFirstLine);
-    sync_unlock();
-    return ret;
+    Lock lock(*this);
+    return _count == 0 ? nullptr : CreateBufferLine(slot(0));
   }
 
   /// @brief Read the last buffer line
   /// @return BufferLine or nullptr if empty
   BufferLine<BuffT> *ReadLast()
   {
-    if (_indexLastLine < 0)
-      return nullptr;
-
-    sync_lock();
-    BufferLine<BuffT> *ret = CreateBufferLine(_indexLastLine);
-    sync_unlock();
-    return ret;
+    Lock lock(*this);
+    return _count == 0 ? nullptr : CreateBufferLine(slot(_count - 1));
   }
 
-  /// @brief Read the next buffer line with given id
-  /// @return BufferLine or nullptr if not found
+  /// @brief Read the line after the one with the given id. When that line
+  /// was already overwritten, the reading goes on from the first line.
+  /// @return BufferLine or nullptr if it was the last line (or a newer one)
   BufferLine<BuffT> *ReadNext(uint32_t id)
   {
-    if (_indexLastLine < 0)
+    Lock lock(*this);
+
+    if (_count == 0)
       return nullptr;
 
-    sync_lock();
-    BufferLine<BuffT> *ret = nullptr;
+    for (uint16_t n = 0; n < _count; n++)
+      if (lines[slot(n)].id == id)
+        return n + 1 < _count ? CreateBufferLine(slot(n + 1)) : nullptr;
 
-    // Find the next line with given id
-    for (int16_t index = _indexFirstLine; index != _indexLastLine; index = getNextIndex(index))
-    {
-      // If the current line has the given id, return it
-      if (lines[index].id == id)
-      {
-        ret = CreateBufferLine(getNextIndex(index));
-        break;
-      }
-    }
-
-    sync_unlock();
-
-    // If there are no more lines, return nullptr
-    return ret;
+    // Ids grow by one per line: one before the first was overwritten.
+    bool older = (int32_t)(id - lines[slot(0)].id) < 0;
+    return older ? CreateBufferLine(slot(0)) : nullptr;
   }
 
   // Delete the current one, and return next line.
@@ -318,7 +262,7 @@ public:
     uint32_t id = line->GetId();
     // Delete the current line
     delete line;
-    // Return the next line with the same ID
+    // Return the next line
     return ReadNext(id);
   }
 
@@ -326,6 +270,7 @@ public:
 
   void SnapshotToFile(const char *outFileName, const char *firstHtmlFilePath, const char *lastHtmlFilePath)
   {
+    Lock lock(*this);
     std::ofstream file;
     file.open(outFileName);
     typename std::filesystem::path currentPath = std::filesystem::current_path();
@@ -335,7 +280,7 @@ public:
     file << "  <p style=\"margin: 4px;\">BufferSize: " << _bufferSize << ", MaxLines: " << _maxLines << "</p>\n";
     file << "  <p style=\"margin: 4px;\">Buffer cells:</p>\n";
     pushBuffer(file);
-    file << "  <p style=\"margin: 4px;\">IndexFirstLine: " << _indexFirstLine << ", IndexLastLine: " << _indexLastLine << "</p>\n";
+    file << "  <p style=\"margin: 4px;\">IndexFirstLine: " << _first << ", Lines: " << _count << "</p>\n";
     file << "  <p style=\"margin: 4px;\">Lines:</p>";
     pushLines(file);
     copyContent(file, lastHtmlFilePath);
@@ -355,11 +300,96 @@ private:
   // Maximum number of lines
   const uint16_t _maxLines;
 
-  // Index of the first line
-  int16_t _indexFirstLine = -1;
+  // Slot in `lines` of the first line.
+  uint16_t _first = 0;
+  // Lines held, from `_first` on.
+  uint16_t _count = 0;
+  // Cells the lines take.
+  uint16_t _used = 0;
+  // Where the next line starts: right after the last one.
+  uint16_t _writeIndex = 0;
+  // Id of the last line written; 0 before the first.
+  uint32_t _lastId = 0;
 
-  // Index of the last line
-  int16_t _indexLastLine = -1;
+  /// Locks the buffer for as long as it lives.
+  class Lock
+  {
+  public:
+    explicit Lock(FlexibleCircularBuffer &buffer) : _buffer(buffer) { _buffer.sync_lock(); }
+    ~Lock() { _buffer.sync_unlock(); }
+    Lock(const Lock &) = delete;
+    Lock &operator=(const Lock &) = delete;
+
+  private:
+    FlexibleCircularBuffer &_buffer;
+  };
+
+  /// Slot in `lines` of the n-th line, counted from the first.
+  uint16_t slot(uint16_t n) const
+  {
+    return (uint16_t)((_first + n) % _maxLines);
+  }
+
+  /// Buffer index `offset` cells after `start`.
+  uint16_t cell(uint16_t start, uint16_t offset) const
+  {
+    return (uint16_t)((start + offset) % _bufferSize);
+  }
+
+  /// Buffer index right after the line.
+  uint16_t endOf(const BufferLineMarker &line) const
+  {
+    return cell(line.startIndex, line.length);
+  }
+
+  /// The next id; 0 is the error value, so it is skipped when the ids wrap.
+  uint32_t nextId()
+  {
+    _lastId++;
+    if (_lastId == 0)
+      _lastId = 1;
+    return _lastId;
+  }
+
+  void dropFirst()
+  {
+    _used -= lines[_first].length;
+    _first = slot(1);
+    _count--;
+  }
+
+  /// Copies `length` cells to the buffer from `start` on, going on from the
+  /// buffer's start when they reach its end.
+  void copyIn(uint16_t start, const BuffT *data, uint16_t length)
+  {
+    uint16_t tail = _bufferSize - start;
+    uint16_t first = length < tail ? length : tail;
+    memcpy(buff + start, data, first * sizeof(BuffT));
+    memcpy(buff, data + first, (length - first) * sizeof(BuffT));
+  }
+
+  BuffT *AllocLineData(const BufferLineMarker &line, uint16_t &length)
+  {
+    length = line.length;
+    BuffT *lineData = (BuffT *)malloc(sizeof(BuffT) * length);
+    if (lineData == nullptr)
+      return nullptr;
+    uint16_t tail = _bufferSize - line.startIndex;
+    uint16_t first = length < tail ? length : tail;
+    memcpy(lineData, buff + line.startIndex, first * sizeof(BuffT));
+    memcpy(lineData + first, buff, (length - first) * sizeof(BuffT));
+    return lineData;
+  }
+
+  /// A copy of the line in `index`, or nullptr when out of memory.
+  BufferLine<BuffT> *CreateBufferLine(uint16_t index)
+  {
+    uint16_t length = 0;
+    BuffT *lineData = AllocLineData(lines[index], length);
+    if (lineData == nullptr)
+      return nullptr;
+    return new EditableBufferLine<BuffT>(lineData, length, lines[index].id);
+  }
 
 #ifdef DebugMode_FlexibleCircularBuffer
 
@@ -378,58 +408,41 @@ private:
     }
   }
 
-  bool cellExistInLine(uint16_t cell, BufferLineMarker &line)
+  bool cellExistInLine(uint16_t c, const BufferLineMarker &line) const
   {
-    if (line.startIndex < line.endIndex)
-      return line.startIndex <= cell && cell <= line.endIndex;
-    return cell <= line.endIndex || line.startIndex <= cell;
+    return (uint16_t)((c + _bufferSize - line.startIndex) % _bufferSize) < line.length;
   }
 
-  BufferLineMarker *GetLineByCell(uint16_t cell)
+  const BufferLineMarker *GetLineByCell(uint16_t c) const
   {
-    if (_indexLastLine < 0)
-      return nullptr;
-
-    for (int16_t index = _indexFirstLine; true; index = getNextIndex(index))
-    {
-      if (cellExistInLine(cell, lines[index]))
-        return &lines[index];
-      if (index == _indexLastLine)
-        break;
-    }
-
+    for (uint16_t n = 0; n < _count; n++)
+      if (cellExistInLine(c, lines[slot(n)]))
+        return &lines[slot(n)];
     return nullptr;
   }
 
   void pushBuffer(std::ofstream &file)
   {
     const uint16_t cellsInRow = 40;
-    uint16_t countRows = _bufferSize / cellsInRow;
-
-    BufferLineMarker *currentLine = nullptr;
 
     file << "  <table id=\"Buffer\">\n";
 
     for (uint16_t i = 0; i < _bufferSize; i++)
     {
-
-      if (i > 0 && ((i % cellsInRow) == 0 || i == _bufferSize))
+      if (i > 0 && (i % cellsInRow) == 0)
         file << "    </tr>\n";
 
       if ((i % cellsInRow) == 0)
         file << "    <tr>\n";
 
-      if (currentLine == nullptr)
-        currentLine = GetLineByCell(i);
-      else if (!cellExistInLine(i, *currentLine))
-        currentLine = GetLineByCell(i);
+      const BufferLineMarker *currentLine = GetLineByCell(i);
 
       file << "      <td class=\"buffer-cell";
       if (currentLine != nullptr)
       {
         if (currentLine->startIndex == i)
           file << " buffer-first-line-cell";
-        if (currentLine->endIndex == i)
+        if (cell(currentLine->startIndex, currentLine->length - 1) == i)
           file << " buffer-last-line-cell";
         file << " color-" << currentLine->id % 10;
       }
@@ -438,20 +451,36 @@ private:
       file << "</span></td>\n";
     }
 
+    file << "    </tr>\n";
     file << "  </table>";
   }
 
-  void outBuffT(std::ofstream &file, BuffT &cell)
+  void outBuffT(std::ofstream &file, const BuffT &c)
   {
-    file << cell;
+    if (std::is_same<BuffT, char>::value)
+    {
+      char ch = (char)c;
+      if (ch == '\0')
+        file << "\\0";
+      else if (ch == '\n')
+        file << "\\n";
+      else if (ch == '\r')
+        file << "\\r";
+      else if (ch == '\t')
+        file << "\\t";
+      else
+        file << ch;
+      return;
+    }
+    file << c;
   }
 
-  void pushBuffT(std::ofstream &file, BuffT *data, uint16_t length)
+  void pushBuffT(std::ofstream &file, const BuffT *data, uint16_t length)
   {
     for (uint16_t i = 0; i < length; i++)
     {
-      file << outBuffT(file, data[i]);
-      if (i < length - 1)
+      outBuffT(file, data[i]);
+      if (!std::is_same<BuffT, char>::value && i + 1 < length)
         file << ", ";
     }
   }
@@ -463,21 +492,13 @@ private:
     file << "      <th><span>index</span></th>\n";
     file << "      <th><span>id</span></th>\n";
     file << "      <th><span>startIndex</span></th>\n";
-    file << "      <th><span>endIndex</span></th>\n";
-    file << "      <th><span>Length</span></td>\n";
+    file << "      <th><span>Length</span></th>\n";
     file << "      <th><span>data</span></th>\n";
     file << "    </tr>\n";
 
     for (uint16_t i = 0; i < _maxLines; i++)
     {
-      bool isActiveLine = false;
-      if (_indexLastLine >= 0)
-      {
-        if (_indexFirstLine <= _indexLastLine)
-          isActiveLine = i <= _indexLastLine && i >= _indexFirstLine;
-        else
-          isActiveLine = i <= _indexLastLine || _indexFirstLine <= i;
-      }
+      bool isActiveLine = (uint16_t)((i + _maxLines - _first) % _maxLines) < _count;
 
       uint16_t length = 0;
       BuffT *lineData = nullptr;
@@ -491,77 +512,19 @@ private:
       file << "      <td><span>" << i << "</span></td>\n";
       file << "      <td><span>" << lines[i].id << "</span></td>\n";
       file << "      <td><span>" << lines[i].startIndex << "</span></td>\n";
-      file << "      <td><span>" << lines[i].endIndex << "</span></td>\n";
       file << "      <td><span>" << length << "</span></td>\n";
       file << "      <td><span>";
-      if (isActiveLine)
+      if (lineData != nullptr)
         pushBuffT(file, lineData, length);
       file << "</span></td>\n";
       file << "    </tr>\n";
 
       free(lineData);
     }
+    file << "  </table>\n";
   }
 
 #endif
-
-  /// @brief Get the next index in the text buffer.
-  /// @param[in] index The current index.
-  int16_t getNextIndex(int16_t index)
-  {
-    // Return the next index in the buffer.
-    return (index + 1) % _maxLines;
-  }
-
-  /// @brief Get the previous index in the text buffer.
-  /// @param[in] index The current index.
-  int16_t getPrevIndex(int16_t index)
-  {
-    // Return the previous index in the buffer.
-    return (index + _maxLines - 1) % _maxLines;
-  };
-
-  void FixIntersection(BufferLineMarker &newLine)
-  {
-    BufferLineMarker *line = &lines[_indexFirstLine];
-    bool InIntersection = line->inIntersection(newLine);
-    while (InIntersection)
-    {
-      _indexFirstLine = getNextIndex(_indexFirstLine);
-      line = &lines[_indexFirstLine];
-      InIntersection = line->inIntersection(newLine);
-    }
-  }
-
-  uint16_t calculateLineLength(BufferLineMarker &line)
-  {
-    if (line.startIndex < line.endIndex)
-      return line.endIndex - line.startIndex + 1;
-    return _bufferSize - line.startIndex + line.endIndex + 1;
-  }
-
-  BuffT *AllocLineData(BufferLineMarker &line, uint16_t &length)
-  {
-    length = calculateLineLength(line);
-    BuffT *lineData = (BuffT *)malloc(sizeof(BuffT) * length);
-    // If the line is not fragmented
-    if (line.startIndex < line.endIndex)
-    {
-      memcpy(lineData, buff + line.startIndex, length * sizeof(BuffT));
-      return lineData;
-    }
-    // Otherwise, create a new line from fragments.
-    memcpy(lineData, buff + line.startIndex, (_bufferSize - line.startIndex) * sizeof(BuffT));
-    memcpy(lineData + _bufferSize - line.startIndex, buff, (line.endIndex + 1) * sizeof(BuffT));
-    return lineData;
-  }
-
-  BufferLine<BuffT> *CreateBufferLine(int16_t index)
-  {
-    uint16_t length = 0;
-    BuffT *lineData = AllocLineData(lines[index], length);
-    return new EditableBufferLine<BuffT>(lineData, length, lines[index].id);
-  }
 
   // FreeRTOS Thread sync mutex.
 #ifdef ThreadSafe
@@ -571,13 +534,12 @@ private:
 #endif
 
   /// @brief Thread lock
-  bool sync_lock()
+  void sync_lock()
   {
 #ifdef ThreadSafe
 #if ThreadSafe == FreeRTOS
-    return sync_mutex ? (xSemaphoreTake(sync_mutex, portMAX_DELAY) == pdTRUE) : false;
-#else
-    return true;
+    if (sync_mutex)
+      xSemaphoreTake(sync_mutex, portMAX_DELAY);
 #endif
 #endif
   }
@@ -587,36 +549,11 @@ private:
   {
 #ifdef ThreadSafe
 #if ThreadSafe == FreeRTOS
-    xSemaphoreGive(sync_mutex);
+    if (sync_mutex)
+      xSemaphoreGive(sync_mutex);
 #endif
 #endif
   }
 };
-
-#ifdef DebugMode_FlexibleCircularBuffer
-
-template <>
-void FlexibleCircularBuffer<char>::outBuffT(std::ofstream &file, char &cell)
-{
-  if (cell == '\0')
-    file << "\\0";
-  else if (cell == '\n')
-    file << "\\n";
-  else if (cell == '\r')
-    file << "\\r";
-  else if (cell == '\t')
-    file << "\\t";
-  else
-    file << cell;
-}
-
-template <>
-void FlexibleCircularBuffer<char>::pushBuffT(std::ofstream &file, char *data, uint16_t length)
-{
-  for (uint16_t i = 0; i < length; i++)
-    outBuffT(file, data[i]);
-}
-
-#endif
 
 #endif
